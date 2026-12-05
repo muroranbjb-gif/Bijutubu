@@ -1,0 +1,98 @@
+// 美術部 蔵書データベースの中継役（Cloudflare Workers）
+// Settings > Variables and Secrets に、次の2つを「Secret」で登録してください。
+//   GH_TOKEN   : Bijutubu-data だけに Contents: Read and write を付けたトークン
+//   PASSPHRASE : 部内の合言葉（推測されにくい12文字以上）
+
+const GH_OWNER = 'kakikukeabc-tech';
+const GH_REPO = 'Bijutubu-data';   // 非公開（Private）リポジトリ
+const GH_BRANCH = 'main';
+const GH_PATH = 'data.json';
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Passphrase',
+};
+
+function reply(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+async function samePassphrase(a, b) {
+  const hash = async s => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+  const [x, y] = await Promise.all([hash(a), hash(b)]);
+  return x.reduce((diff, v, i) => diff | (v ^ y[i]), 0) === 0;
+}
+
+function github(env, path, options = {}) {
+  return fetch('https://api.github.com/repos/' + GH_OWNER + '/' + GH_REPO + path, {
+    ...options,
+    headers: {
+      'Accept': 'application/vnd.github+json',
+      'Authorization': 'Bearer ' + env.GH_TOKEN,
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'bijutubu-relay',
+      'Content-Type': 'application/json',
+    },
+  });
+}
+
+function toBase64(text) {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function fromBase64(value) {
+  const binary = atob(value.replace(/\s/g, ''));
+  return new TextDecoder().decode(Uint8Array.from(binary, c => c.charCodeAt(0)));
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+    if (!env.GH_TOKEN || !env.PASSPHRASE) return reply({ error: '中継役の Secret が未設定です。' }, 500);
+
+    let given = '';
+    try { given = decodeURIComponent(request.headers.get('X-Passphrase') || ''); } catch (e) {}
+    if (!(await samePassphrase(given, env.PASSPHRASE.trim()))) return reply({ error: '合言葉が違います。' }, 401);
+
+    try {
+      if (request.method === 'GET') {
+        const res = await github(env, '/contents/' + GH_PATH + '?ref=' + GH_BRANCH);
+        if (res.status === 404) {
+          // data.json がまだ無いのか、リポジトリに届いていないのかを区別する
+          const repo = await github(env, '');
+          if (!repo.ok) return reply({ error: 'リポジトリにアクセスできません（HTTP ' + repo.status + '）' }, 502);
+          return reply({ exists: false, sha: null, data: null });
+        }
+        if (!res.ok) return reply({ error: 'GitHub読み込み失敗（HTTP ' + res.status + '）' }, 502);
+        const file = await res.json();
+        return reply({ exists: true, sha: file.sha, data: JSON.parse(fromBase64(file.content)) });
+      }
+
+      if (request.method === 'PUT') {
+        const { data, sha } = await request.json();
+        if (!data || !Array.isArray(data.books) || !Array.isArray(data.trash)) {
+          return reply({ error: 'データの形式が正しくありません。' }, 400);
+        }
+        const text = JSON.stringify({ version: 2, updatedAt: new Date().toISOString(), books: data.books, trash: data.trash }, null, 1);
+        if (new TextEncoder().encode(text).length > 900000) return reply({ error: 'データが大きすぎます。' }, 413);
+        const body = { message: '蔵書データを更新', content: toBase64(text), branch: GH_BRANCH };
+        if (sha) body.sha = sha;
+        const res = await github(env, '/contents/' + GH_PATH, { method: 'PUT', body: JSON.stringify(body) });
+        if (res.status === 409 || res.status === 422) return reply({ error: '競合' }, 409);
+        if (!res.ok) return reply({ error: 'GitHub保存失敗（HTTP ' + res.status + '）' }, 502);
+        const result = await res.json();
+        return reply({ sha: result.content.sha });
+      }
+
+      return reply({ error: '使えない操作です。' }, 405);
+    } catch (e) {
+      return reply({ error: '中継役でエラーが起きました。' }, 500);
+    }
+  },
+};
