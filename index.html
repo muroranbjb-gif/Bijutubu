@@ -1,98 +1,1683 @@
-// 美術部 蔵書データベースの中継役（Cloudflare Workers）
-// Settings > Variables and Secrets に、次の2つを「Secret」で登録してください。
-//   GH_TOKEN   : Bijutubu-data だけに Contents: Read and write を付けたトークン
-//   PASSPHRASE : 部内の合言葉（推測されにくい12文字以上）
-
-const GH_OWNER = 'muroranbjb-gif';
-const GH_REPO = 'Bijutubu-data';   // 非公開（Private）リポジトリ
-const GH_BRANCH = 'main';
-const GH_PATH = 'data.json';
-
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Passphrase',
-};
-
-function reply(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-  });
-}
-
-async function samePassphrase(a, b) {
-  const hash = async s => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
-  const [x, y] = await Promise.all([hash(a), hash(b)]);
-  return x.reduce((diff, v, i) => diff | (v ^ y[i]), 0) === 0;
-}
-
-function github(env, path, options = {}) {
-  return fetch('https://api.github.com/repos/' + GH_OWNER + '/' + GH_REPO + path, {
-    ...options,
-    headers: {
-      'Accept': 'application/vnd.github+json',
-      'Authorization': 'Bearer ' + env.GH_TOKEN,
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'bijutubu-relay',
-      'Content-Type': 'application/json',
-    },
-  });
-}
-
-function toBase64(text) {
-  let binary = '';
-  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function fromBase64(value) {
-  const binary = atob(value.replace(/\s/g, ''));
-  return new TextDecoder().decode(Uint8Array.from(binary, c => c.charCodeAt(0)));
-}
-
-export default {
-  async fetch(request, env) {
-    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-    if (!env.GH_TOKEN || !env.PASSPHRASE) return reply({ error: '中継役の Secret が未設定です。' }, 500);
-
-    let given = '';
-    try { given = decodeURIComponent(request.headers.get('X-Passphrase') || ''); } catch (e) {}
-    if (!(await samePassphrase(given, env.PASSPHRASE.trim()))) return reply({ error: '合言葉が違います。' }, 401);
-
-    try {
-      if (request.method === 'GET') {
-        const res = await github(env, '/contents/' + GH_PATH + '?ref=' + GH_BRANCH);
-        if (res.status === 404) {
-          // data.json がまだ無いのか、リポジトリに届いていないのかを区別する
-          const repo = await github(env, '');
-          if (!repo.ok) return reply({ error: 'リポジトリにアクセスできません（HTTP ' + repo.status + '）' }, 502);
-          return reply({ exists: false, sha: null, data: null });
-        }
-        if (!res.ok) return reply({ error: 'GitHub読み込み失敗（HTTP ' + res.status + '）' }, 502);
-        const file = await res.json();
-        return reply({ exists: true, sha: file.sha, data: JSON.parse(fromBase64(file.content)) });
-      }
-
-      if (request.method === 'PUT') {
-        const { data, sha } = await request.json();
-        if (!data || !Array.isArray(data.books) || !Array.isArray(data.trash)) {
-          return reply({ error: 'データの形式が正しくありません。' }, 400);
-        }
-        const text = JSON.stringify({ version: 2, updatedAt: new Date().toISOString(), books: data.books, trash: data.trash }, null, 1);
-        if (new TextEncoder().encode(text).length > 900000) return reply({ error: 'データが大きすぎます。' }, 413);
-        const body = { message: '蔵書データを更新', content: toBase64(text), branch: GH_BRANCH };
-        if (sha) body.sha = sha;
-        const res = await github(env, '/contents/' + GH_PATH, { method: 'PUT', body: JSON.stringify(body) });
-        if (res.status === 409 || res.status === 422) return reply({ error: '競合' }, 409);
-        if (!res.ok) return reply({ error: 'GitHub保存失敗（HTTP ' + res.status + '）' }, 502);
-        const result = await res.json();
-        return reply({ sha: result.content.sha });
-      }
-
-      return reply({ error: '使えない操作です。' }, 405);
-    } catch (e) {
-      return reply({ error: '中継役でエラーが起きました。' }, 500);
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>美術サークル 蔵書管理データベース</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-sub: #f7f7f5;
+      --bg-hover: #f1f1ef;
+      --border: #e6e6e4;
+      --text: #37352f;
+      --text-muted: #787774;
+      --accent: #2383e2;
+      --accent-hover: #1a6ec2;
+      --danger: #eb5757;
+      --cat-art-bg: #fef9c3;
+      --cat-art-text: #854d0e;
+      --cat-guide-bg: #dcfce7;
+      --cat-guide-text: #166534;
+      --cat-story-bg: #e0f2fe;
+      --cat-story-text: #075985;
+      --status-avail-bg: #eefbf3;
+      --status-avail-text: #15803d;
+      --status-avail-border: #bbf7d0;
+      --status-lent-bg: #fff1f2;
+      --status-lent-text: #be123c;
+      --status-lent-border: #fecdd3;
+      --radius: 6px;
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
     }
-  },
-};
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 32px 24px 64px;
+    }
+
+    header {
+      margin-bottom: 20px;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 6px;
+    }
+
+    h1 {
+      font-size: 26px;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .backup-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--status-avail-text);
+      background: var(--status-avail-bg);
+      border: 1px solid var(--status-avail-border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-weight: 500;
+    }
+
+    .subtitle {
+      color: var(--text-muted);
+      font-size: 14px;
+      margin: 0 0 16px;
+    }
+
+    .rule-box {
+      background: var(--bg-sub);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      font-size: 13px;
+      color: var(--text);
+      margin-bottom: 24px;
+    }
+
+    .rule-box-title {
+      font-weight: 600;
+      margin-bottom: 4px;
+      color: var(--text);
+    }
+
+    .rule-box ul {
+      margin: 4px 0 0;
+      padding-left: 20px;
+      color: var(--text-muted);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius);
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tab-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: var(--bg-sub);
+      color: var(--text);
+      font-weight: 600;
+      border-color: var(--border);
+    }
+
+    .tab-count {
+      font-size: 11px;
+      background: #e9e9e7;
+      padding: 1px 6px;
+      border-radius: 10px;
+      color: var(--text-muted);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .search-input,
+    .status-filter {
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 13px;
+      outline: none;
+      background: var(--bg);
+      color: var(--text);
+      transition: border-color 0.15s;
+    }
+
+    .search-input {
+      width: 210px;
+    }
+
+    .search-input:focus,
+    .status-filter:focus {
+      border-color: var(--accent);
+    }
+
+    .btn {
+      padding: 6px 12px;
+      border-radius: var(--radius);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      transition: background 0.15s;
+    }
+
+    .btn:hover {
+      background: var(--bg-hover);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-sm {
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+
+    .btn-danger {
+      color: var(--danger);
+      border-color: transparent;
+      background: transparent;
+    }
+
+    .btn-danger:hover {
+      background: #fee2e2;
+    }
+
+    .btn-restore {
+      color: var(--status-avail-text);
+      border-color: var(--status-avail-border);
+      background: var(--status-avail-bg);
+    }
+
+    .btn-restore:hover {
+      background: #dcfce7;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+      text-align: left;
+    }
+
+    th {
+      background: var(--bg-sub);
+      color: var(--text-muted);
+      font-weight: 600;
+      font-size: 12px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      user-select: none;
+      cursor: pointer;
+    }
+
+    th:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+    }
+
+    th.no-sort {
+      cursor: default;
+    }
+
+    th.no-sort:hover {
+      background: var(--bg-sub);
+      color: var(--text-muted);
+    }
+
+    td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: var(--bg-hover);
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .badge-art {
+      background: var(--cat-art-bg);
+      color: var(--cat-art-text);
+    }
+
+    .badge-guide {
+      background: var(--cat-guide-bg);
+      color: var(--cat-guide-text);
+    }
+
+    .badge-story {
+      background: var(--cat-story-bg);
+      color: var(--cat-story-text);
+    }
+
+    .status-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      transition: transform 0.1s, opacity 0.15s;
+    }
+
+    .status-btn:hover {
+      opacity: 0.85;
+    }
+
+    .status-btn:active {
+      transform: scale(0.97);
+    }
+
+    .status-available {
+      background: var(--status-avail-bg);
+      color: var(--status-avail-text);
+      border-color: var(--status-avail-border);
+    }
+
+    .status-lent {
+      background: var(--status-lent-bg);
+      color: var(--status-lent-text);
+      border-color: var(--status-lent-border);
+    }
+
+    .borrower-sub {
+      display: block;
+      font-size: 11px;
+      color: var(--status-lent-text);
+      margin-top: 4px;
+      font-weight: 600;
+    }
+
+    .lent-date-sub {
+      display: block;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 1px;
+    }
+
+    .col-status {
+      min-width: 145px;
+      white-space: nowrap;
+    }
+
+    .col-title {
+      font-weight: 600;
+      min-width: 200px;
+    }
+
+    .col-desc {
+      min-width: 210px;
+      color: #4a4842;
+    }
+
+    .col-owner {
+      white-space: nowrap;
+      min-width: 80px;
+    }
+
+    .col-note {
+      min-width: 160px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .col-actions {
+      white-space: nowrap;
+      text-align: right;
+      width: 110px;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 40px 16px;
+      color: var(--text-muted);
+      font-size: 14px;
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 15, 15, 0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 16px;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal {
+      background: var(--bg);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+      width: 100%;
+      max-width: 520px;
+      max-height: 85vh;
+      overflow-y: auto;
+      padding: 24px;
+    }
+
+    .modal h2 {
+      margin: 0 0 12px;
+      font-size: 18px;
+    }
+
+    .modal-book-name {
+      background: var(--bg-sub);
+      padding: 8px 12px;
+      border-radius: var(--radius);
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 16px;
+      border: 1px solid var(--border);
+    }
+
+    .form-group {
+      margin-bottom: 14px;
+    }
+
+    .form-group label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+
+    .form-group input,
+    .form-group select,
+    .form-group textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 14px;
+      font-family: inherit;
+    }
+
+    .form-group textarea {
+      resize: vertical;
+      min-height: 70px;
+    }
+
+    .modal-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 20px;
+    }
+
+    /* バックアップ履歴リスト */
+    .backup-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .backup-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-sub);
+      font-size: 13px;
+    }
+
+    .backup-item-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .backup-item-time {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .backup-item-reason {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* BIJUTUBU_GITHUB_SYNC_V1 */
+    .sync-panel { display:flex; align-items:center; gap:9px; flex-wrap:wrap; margin:14px 0; padding:12px 14px; border:1px solid var(--border); border-radius:var(--radius); background:var(--bg-sub); }
+    .sync-panel .sync-title { font-weight:700; white-space:nowrap; }
+    .sync-panel .sync-status { color:var(--text-muted); font-size:12px; flex:1 1 220px; }
+    .sync-panel input { min-width:220px; flex:1 1 260px; padding:8px 10px; border:1px solid var(--border); border-radius:var(--radius); }
+    .sync-panel .sync-help { flex-basis:100%; font-size:12px; color:var(--text-muted); }
+    .sync-panel .sync-help a { color:var(--accent); }
+
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="header-top">
+        <h1>美術サークル 蔵書・資料データベース</h1>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="backup-indicator" id="backup-status">● 自動バックアップ待機中</span>
+          <button class="btn btn-sm" id="btn-backups" title="過去の自動バックアップから復元">バックアップ履歴</button>
+        </div>
+      </div>
+      <p class="subtitle">美術サークルに置いてある書籍・画集・映像資料の一覧と貸出管理ページです。</p>
+      <div class="rule-box">
+        <div class="rule-box-title">利用・貸出ルール</div>
+        <ul>
+          <li><strong>借りるとき・返すとき：</strong> 各行の「保管中」ボタンを押すと<strong>借りる人の名前入力画面</strong>が開き、貸出日時が自動記録されます。返却時は「貸出中」ボタンを押してください。</li>
+          <li><strong>除去とゴミ箱：</strong> 「除去」を押した本は完全消去されず<strong>「ゴミ箱」タブ</strong>に履歴として残ります。いつでも元の場所へ復元できます。</li>
+          <li><strong>自動バックアップとCSV：</strong> データに変更があるたびに自動バックアップが保存されます。手元にファイル保存したい場合は「CSVダウンロード」を押してください。</li>
+        </ul>
+      </div>
+    </header>
+
+    <section class="sync-panel" aria-label="部内データ共有">
+      <span class="sync-title">☁ 部内で共有</span>
+      <span class="sync-status" id="sync-status" aria-live="polite">接続状態を確認しています…</span>
+      <input id="passphrase-input" type="password" autocomplete="off" placeholder="部の合言葉" aria-label="部の合言葉">
+      <button type="button" class="btn btn-sm btn-primary" id="btn-connect">接続</button>
+      <button type="button" class="btn btn-sm" id="btn-sync">最新にする</button>
+      <button type="button" class="btn btn-sm" id="btn-disconnect">切断</button>
+      <div class="sync-help">
+        合言葉を入れて接続すると、貸出・返却などの変更は自動で全員に共有されます。
+        合言葉はこの端末のブラウザに保存されます（共用の端末では使い終わったら「切断」してください）。
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div class="tabs" id="category-tabs">
+        <button class="tab-btn active" data-cat="ALL">すべて <span class="tab-count" id="count-ALL">0</span></button>
+        <button class="tab-btn" data-cat="画集・写真集・図鑑など">画集・写真集・図鑑など <span class="tab-count" id="count-art">0</span></button>
+        <button class="tab-btn" data-cat="指南書">指南書 <span class="tab-count" id="count-guide">0</span></button>
+        <button class="tab-btn" data-cat="物語など">物語など <span class="tab-count" id="count-story">0</span></button>
+        <button class="tab-btn" data-cat="TRASH">🗑 ゴミ箱 <span class="tab-count" id="count-TRASH">0</span></button>
+      </div>
+
+      <div class="actions">
+        <select id="status-filter" class="status-filter" title="貸出状況で絞り込み">
+          <option value="ALL">貸出状況：すべて</option>
+          <option value="保管中">保管中のみ</option>
+          <option value="貸出中">貸出中のみ</option>
+        </select>
+        <input type="text" id="search-input" class="search-input" placeholder="タイトル・解説・借主で検索..." />
+        <button class="btn btn-primary" id="btn-add">＋ 本を追加</button>
+        <button class="btn" id="btn-export">CSVダウンロード</button>
+        <label class="btn" style="cursor:pointer;">
+          CSV読込
+          <input type="file" id="csv-import" accept=".csv" style="display:none;" />
+        </label>
+        <button class="btn" id="btn-reset" title="初期データに戻す">初期状態に戻す</button>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead id="table-head"></thead>
+        <tbody id="book-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 貸出登録モーダル（名前入力） -->
+  <div class="modal-backdrop" id="borrow-backdrop">
+    <div class="modal">
+      <h2>本を借りる</h2>
+      <div class="modal-book-name" id="borrow-book-title"></div>
+      <form id="borrow-form">
+        <input type="hidden" id="borrow-book-id" />
+        <div class="form-group">
+          <label for="borrower-name">借りる人の名前 *</label>
+          <input type="text" id="borrower-name" required placeholder="例：小野（1年）" />
+        </div>
+        <div class="form-group">
+          <label>貸出日時（自動記録）</label>
+          <input type="text" id="borrow-datetime-preview" readonly style="background: var(--bg-sub); color: var(--text-muted);" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="btn-borrow-cancel">キャンセル</button>
+          <button type="submit" class="btn btn-primary">貸出中にする</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 追加・編集モーダル -->
+  <div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal">
+      <h2 id="modal-title">本を追加</h2>
+      <form id="book-form">
+        <input type="hidden" id="book-id" />
+        <div class="form-group">
+          <label for="book-category">ジャンル</label>
+          <select id="book-category" required>
+            <option value="画集・写真集・図鑑など">画集・写真集・図鑑など</option>
+            <option value="指南書">指南書</option>
+            <option value="物語など">物語など</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="book-title">タイトル *</label>
+          <input type="text" id="book-title" required placeholder="例：解剖学アトラス" />
+        </div>
+        <div class="form-group">
+          <label for="book-desc">解説</label>
+          <textarea id="book-desc" placeholder="内容のメモや特徴"></textarea>
+        </div>
+        <div class="form-group">
+          <label for="book-owner">持ち主</label>
+          <input type="text" id="book-owner" placeholder="サークル所有の場合は空欄" />
+        </div>
+        <div class="form-group">
+          <label for="book-note">コメント・備考欄</label>
+          <input type="text" id="book-note" placeholder="例：持ち出し厳禁、寄贈品など" />
+        </div>
+        <div class="form-group">
+          <label for="book-status">貸出状況</label>
+          <select id="book-status">
+            <option value="保管中">保管中</option>
+            <option value="貸出中">貸出中</option>
+          </select>
+        </div>
+        <div id="edit-borrower-group" style="display:none;">
+          <div class="form-group">
+            <label for="book-borrower">借りている人の名前 *</label>
+            <input type="text" id="book-borrower" placeholder="借りている人の名前を入力" />
+          </div>
+          <div class="form-group">
+            <label for="book-lent-at">貸出日時</label>
+            <input type="text" id="book-lent-at" placeholder="例：2026/12/05 17:30" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="btn-cancel">キャンセル</button>
+          <button type="submit" class="btn btn-primary">保存する</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- バックアップ履歴モーダル -->
+  <div class="modal-backdrop" id="backup-backdrop">
+    <div class="modal">
+      <h2>自動バックアップ履歴（最新20件）</h2>
+      <p style="font-size:13px; color:var(--text-muted); margin-top:0;">
+        本の追加・編集・貸出・返却・除去を行うたびに自動でスナップショットが保存されます。
+      </p>
+      <div class="backup-list" id="backup-list"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="btn-backup-close">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = 'art_club_books_v4';
+    const TRASH_KEY = 'art_club_trash_v4';
+    const BACKUP_KEY = 'art_club_backups_v4';
+    const MAX_BACKUPS = 20;
+
+    // 初期蔵書データ（全110件）
+    const DEFAULT_BOOKS = [
+      // 画集・写真集・図鑑など
+      { id: '1', category: '画集・写真集・図鑑など', title: 'クレー 現代世界美術全集 愛蔵普及版 １３', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '2', category: '画集・写真集・図鑑など', title: 'エルンスト/ミロ 現代世界美術全集 愛蔵普及版 １８', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '3', category: '画集・写真集・図鑑など', title: 'ゴーギャン 現代世界美術全集 愛蔵普及版 ７', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '4', category: '画集・写真集・図鑑など', title: 'GNOMES Poortvliet/Huygen', description: 'ノームの生活が絵で解説されている本', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '5', category: '画集・写真集・図鑑など', title: '巨匠の世界 フェルメール', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '6', category: '画集・写真集・図鑑など', title: '巨匠の世界 マティス', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '7', category: '画集・写真集・図鑑など', title: '巨匠の世界 ロダン', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '8', category: '画集・写真集・図鑑など', title: 'FLORA 図鑑 植物の世界', description: 'ドアップで植物の写真が載せられている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '9', category: '画集・写真集・図鑑など', title: '写真集 富士山 季刊風景写真別冊', description: '四季折々の富士山の写真が載っている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '10', category: '画集・写真集・図鑑など', title: '増刊中央公論 印象派・光と影の画家たち', description: 'モネやルノワールなどの絵とその解説', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '11', category: '画集・写真集・図鑑など', title: '大原美術館Ⅰ海外の絵画と彫刻', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '12', category: '画集・写真集・図鑑など', title: '１９９７ 生活の絵本 No１３', description: '主婦向けの雑誌 キルトの記事が興味深い', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '13', category: '画集・写真集・図鑑など', title: '一枚の繪 特集 日本大風景傑作集', description: '読者の人気投票を実施したらしい', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '14', category: '画集・写真集・図鑑など', title: '故宮勝概新編 日本語版', description: '宋の時代など、古代中国の品の写真集', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '15', category: '画集・写真集・図鑑など', title: 'ルーヴル美術館 １７世紀ヨーロッパ絵画', description: '文章量多め。17世紀好きは必見', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '16', category: '画集・写真集・図鑑など', title: '週刊アートギャラリー(1999) ドガ', description: 'エドガー・ドガ（1834~1917）', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '17', category: '画集・写真集・図鑑など', title: '第９１回 2016年 道展', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '18', category: '画集・写真集・図鑑など', title: '目黒雅叙園コレクション 昭和初期の日本画名品展 美人と花鳥', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '19', category: '画集・写真集・図鑑など', title: 'ゾーヴァの箱舟', description: 'シュールな油絵の画集', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '20', category: '画集・写真集・図鑑など', title: '静物画にひそむ謎・語ー近代日本の静物画ー', description: 'いろんな静物画が見れる 解説文は難しい', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '21', category: '画集・写真集・図鑑など', title: '背景ビジュアル資料５ 洋館・洋風建築', description: '教会から監獄まで全６５０カット収録', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '22', category: '画集・写真集・図鑑など', title: '日本の美しい色と言葉 心に響く和のデザインがつくれる本', description: '日本語と色合いをリンクさせる感覚的な本', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '23', category: '画集・写真集・図鑑など', title: '大地', description: '日本国内から海外まで、自然風景の写真集', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '24', category: '画集・写真集・図鑑など', title: 'daVinci/Raffaello ダヴィンチ/ラファエロ', description: 'ダヴィンチとラファエロの作品と解説', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '25', category: '画集・写真集・図鑑など', title: 'SCARF展 たゆたう、ひらく 2026 作品集', description: 'スカーフ展の作品集 部員の作品もある', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '26', category: '画集・写真集・図鑑など', title: 'Chagall/Dufy シャガール/デュフィ', description: '作品と解説', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '27', category: '画集・写真集・図鑑など', title: 'クラシックカー大全', description: '車好きは読んだほうがいい', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '28', category: '画集・写真集・図鑑など', title: 'Journey to Nowhere', description: '加藤さんというＯＢが作った本 黎明期のAIが使われている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '29', category: '画集・写真集・図鑑など', title: 'ざんねんなクルマ事典', description: 'ざんねんなクルマの事例が載っています', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '30', category: '画集・写真集・図鑑など', title: 'ますます！ざんねんなクルマ事典', description: 'ざんねんなクルマの事例が載っています', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '31', category: '画集・写真集・図鑑など', title: '四苦抜きのすすめ', description: '嘘が書いてある', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '32', category: '画集・写真集・図鑑など', title: '江戸商売図絵', description: '江戸時代の絵がたくさん載っている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '33', category: '画集・写真集・図鑑など', title: '江戸庶民風俗図絵', description: '江戸時代の絵がたくさん載っている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '34', category: '画集・写真集・図鑑など', title: '世界美術大全集１先史美術と中南米美術', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '35', category: '画集・写真集・図鑑など', title: '世界美術大全集２エジプト美術', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '36', category: '画集・写真集・図鑑など', title: '世界美術大全集３エーゲ海とギリシア・アルカイック', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '37', category: '画集・写真集・図鑑など', title: '世界美術大全集４ギリシア・クラシックとヘレニズム', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '38', category: '画集・写真集・図鑑など', title: '世界美術大全集５古代地中海とローマ', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '39', category: '画集・写真集・図鑑など', title: '世界美術大全集６ビザンティン美術', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '40', category: '画集・写真集・図鑑など', title: '世界美術大全集７西欧初期中世の美術', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '41', category: '画集・写真集・図鑑など', title: '世界美術大全集８ロマネスク', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '42', category: '画集・写真集・図鑑など', title: '世界美術大全集９ゴシック１', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '43', category: '画集・写真集・図鑑など', title: '世界美術大全集１０ゴシック２', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '44', category: '画集・写真集・図鑑など', title: '世界美術大全集１１イタリア・ルネサンス１', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '45', category: '画集・写真集・図鑑など', title: '世界美術大全集１２イタリア・ルネサンス２', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '46', category: '画集・写真集・図鑑など', title: '世界美術大全集１３イタリア・ルネサンス３', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '47', category: '画集・写真集・図鑑など', title: '世界美術大全集１４北方ルネサンス', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '48', category: '画集・写真集・図鑑など', title: '世界美術大全集１５マニエリスム', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '49', category: '画集・写真集・図鑑など', title: '世界美術大全集１９新古典主義と革命期美術', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '50', category: '画集・写真集・図鑑など', title: '世界美術大全集２６表現主義と社会派', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '51', category: '画集・写真集・図鑑など', title: '世界美術大全集２７ダダとシュルレアリスム', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+
+      // 指南書
+      { id: '52', category: '指南書', title: 'やさしい人物画 人体構造から表現方法まで', description: '棒立ちの線画から動きのある習作までがまとまっている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '53', category: '指南書', title: 'アナトミア 描くための人体の構造', description: '骨格から丁寧に人体の描き方を解説している', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '54', category: '指南書', title: 'THE ART OF ANIMAL DRAWING', description: '馬、トラ、カンガルーなどの描き方を解説している', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '55', category: '指南書', title: '絵画に挑戦！ DO ART 1(創刊号)', description: 'ビューインググリッドの方法など、超初心者向け', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '56', category: '指南書', title: '高校美術１（平成１４年）', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '57', category: '指南書', title: 'デジタルアーティストが知っておくべきアートの原則', description: '奥行など視点の解説、色使いなど（ダークな絵柄の絵も見れる）', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '58', category: '指南書', title: '油彩の混色テクニック', description: '色に対する著者の考え方がまとまっている本', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '59', category: '指南書', title: '油絵 人物を描く', description: '筆遣い、キャンバスの組み立てから描き方まで幅広く網羅', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '60', category: '指南書', title: '建築術 企画のまとめ方', description: '建物を建てる計画の立て方 みたいな？', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '61', category: '指南書', title: '油絵技法 質感を出す', description: '様々なものの質感を表現するための技法がまとまっている本', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '62', category: '指南書', title: '淡彩スケッチ入門', description: '水彩のスケッチの方法がまとまっている本', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '63', category: '指南書', title: 'デザイナーのための鉛筆デッサン', description: '鉛筆デッサンについて力強く解説している（石膏像など）', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '64', category: '指南書', title: 'カメラシリーズX 作品と撮影テクニック 絞りの基本攻略', description: '', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '65', category: '指南書', title: '手作りの革ひもアクセサリー', description: 'バンドやストラップなど、おしゃれな紐を作るのに役立つ', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '66', category: '指南書', title: '折り紙読本Ⅱ', description: 'クジャクや子猫など、多種多様にして難解な折り紙の方法がある', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '67', category: '指南書', title: '美術の表現と鑑賞', description: '中学生向けの資料集？', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '68', category: '指南書', title: 'コピックで描こう！ カラーイラスト上達メイキング', description: '帯より「アナログの本気！コピックのテクニックガイド！」', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '69', category: '指南書', title: '作る！超リアルなジオラマ', description: 'ジオラマのイラストに、素材の詳しい解説が描いてある本', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '70', category: '指南書', title: '光と色のチュートリアル デジタル塗りの極意', description: 'マンガで分かりやすく解説 ソフトはフォトショップ', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '71', category: '指南書', title: '漫画の描き方 カラー編・設定編', description: '漫画の作り方を漫画で解説している', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '72', category: '指南書', title: '油絵入門 基本から始めよう', description: '書き込まない感じの画風 段階にわけて解説している', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '73', category: '指南書', title: '始めてでも楽しくできる デッサンの基本', description: '明暗から立体感の出し方、形のとりかたまで優しく解説している', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '74', category: '指南書', title: '図解 OpenGLによる３次元CGアニメーション', description: '平成２６年発行 まだ使える可能性あり', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '75', category: '指南書', title: '服のシワの描き方 マスターブック', description: '若者の服から和服、制服、看護婦などのポージングが載っている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+
+      // 物語など
+      { id: '76', category: '物語など', title: '宮崎駿の空想ノート', description: '宮崎駿の絵とマンガが載っている（軍隊要素多め）', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '77', category: '物語など', title: '千と千尋の神隠し（の冊子？）', description: '制作インタビューの他、三鷹の森美術館のオープン広告が載っている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '78', category: '物語など', title: 'グラフィック版 南総里見八犬伝', description: 'フルカラー。古典の王道。', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '79', category: '物語など', title: '聖なる森の物語', description: '鉛筆画の絵本 ちょっとエッセイぽい', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '80', category: '物語など', title: '風になる', description: '鉛筆と水彩画の本 短歌が載っている', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '81', category: '物語など', title: '宝石の国 １巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '82', category: '物語など', title: '宝石の国 １巻～１３巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '83', category: '物語など', title: '僕だけがいない街 １巻～８巻', description: '漫画', owner: 'XX', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '84', category: '物語など', title: '忘却バッテリー １巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '85', category: '物語など', title: 'お隣の天使様にいつの間にか駄目人間にされていた件 第１巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '86', category: '物語など', title: 'もしも徳川家康が総理大臣になったらー絶倒のアルゴナウタイー 第１巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '87', category: '物語など', title: 'デッドプールーSAMURAIー 第１巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '88', category: '物語など', title: '臣女（おみおんな）', description: '小説', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '89', category: '物語など', title: '屍人荘の殺人', description: '小説', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '90', category: '物語など', title: '呪術廻戦モジュロ 第１～３巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '91', category: '物語など', title: '有害無害玩具', description: '漫画', owner: 'XX', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '92', category: '物語など', title: 'ライチ光クラブ', description: '漫画', owner: 'XX', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '93', category: '物語など', title: 'マクロスプラス Vol.1~4', description: 'ビデオテープ', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '94', category: '物語など', title: '999号室 ROOM999 第１巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '95', category: '物語など', title: 'エリア５１ 第１～１５巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '96', category: '物語など', title: 'EVANGERION:1.11', description: 'ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '97', category: '物語など', title: 'EVANGERION:2.22', description: 'ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '98', category: '物語など', title: 'EVANGERION:3.33', description: 'ブルーレイディスク・サントラビジュアルブック', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '99', category: '物語など', title: 'BLEACH 第１～７２巻', description: '漫画', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '100', category: '物語など', title: 'スパイダーマン １～３', description: 'トビー・マグワイア版。ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '101', category: '物語など', title: 'アメイジング・スパイダーマン １，２', description: 'アンドリュー・ガーフィールド版。ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '102', category: '物語など', title: 'スパイダーマン ファー・フロム・ホーム', description: 'トム・ホランド版2作目。ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '103', category: '物語など', title: 'スパイダーマン ノー・ウェイ・ホーム', description: 'トム・ホランド版3作目。ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '104', category: '物語など', title: 'スパイダーマン：スパイダーバース', description: 'スパイダーバース1作目。ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '105', category: '物語など', title: 'アイアンマン３', description: 'ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '106', category: '物語など', title: 'レディ・プレイヤー・ワン', description: 'ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '107', category: '物語など', title: 'コンスタンティン', description: 'ブルーレイディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '108', category: '物語など', title: 'ジョン・ウィック', description: 'ブルーレイディスク。TSUTAYAのレンタル落ち', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '109', category: '物語など', title: 'オーシャンズ11，12', description: 'DVDディスク。シリーズ１，２作目', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' },
+      { id: '110', category: '物語など', title: 'シックス・センス', description: 'DVDディスク', owner: '', note: '', status: '保管中', borrower: '', lentAt: '' }
+    ];
+
+    let books = loadBooks();
+    let trash = loadTrash();
+    let currentCategory = 'ALL';
+    let currentStatusFilter = 'ALL';
+    let searchQuery = '';
+    let sortKey = '';
+    let sortAsc = true;
+
+    function formatDateTime(date = new Date()) {
+      const y = date.getFullYear();
+      const m = String(date.getMonth() + 1).padStart(2, '0');
+      const d = String(date.getDate()).padStart(2, '0');
+      const hh = String(date.getHours()).padStart(2, '0');
+      const mm = String(date.getMinutes()).padStart(2, '0');
+      return `${y}/${m}/${d} ${hh}:${mm}`;
+    }
+
+    function loadBooks() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            return parsed.map(b => ({
+              status: '保管中',
+              borrower: '',
+              lentAt: '',
+              ...b
+            }));
+          }
+        }
+      } catch (e) {}
+      return JSON.parse(JSON.stringify(DEFAULT_BOOKS));
+    }
+
+    function loadTrash() {
+      try {
+        const saved = localStorage.getItem(TRASH_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) return parsed;
+        }
+      } catch (e) {}
+      return [];
+    }
+
+    function loadBackups() {
+      try {
+        const saved = localStorage.getItem(BACKUP_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) return parsed;
+        }
+      } catch (e) {}
+      return [];
+    }
+
+    function saveBackup(reason) {
+      const now = formatDateTime(new Date());
+      const backups = loadBackups();
+      backups.unshift({
+        id: String(Date.now()),
+        timestamp: now,
+        reason,
+        books: JSON.parse(JSON.stringify(books)),
+        trash: JSON.parse(JSON.stringify(trash))
+      });
+      if (backups.length > MAX_BACKUPS) backups.length = MAX_BACKUPS;
+      localStorage.setItem(BACKUP_KEY, JSON.stringify(backups));
+
+      const indicator = document.getElementById('backup-status');
+      if (indicator) indicator.textContent = `● 自動バックアップ済（${now}）`;
+    }
+
+    // 変更があるたびに自動バックアップして、共有する
+    function commitChange(reason = 'データ更新') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(books));
+      localStorage.setItem(TRASH_KEY, JSON.stringify(trash));
+      saveBackup(reason);
+      syncData();
+    }
+
+    // 部内共有（中継役の Cloudflare Workers 経由）
+    const API_URL = ''; // ← ここに中継役のURLを入れる（例：'https://bijutubu.xxxx.workers.dev'）
+    const PASS_KEY = 'bijutubu_passphrase';
+    const BASE_KEY = 'bijutubu_sync_base';
+    let passphrase = localStorage.getItem(PASS_KEY) || '';
+    let syncRunning = null;
+    let syncAgain = false;
+
+    function setSyncStatus(message) {
+      document.getElementById('sync-status').textContent = message;
+    }
+
+    function loadBase() {
+      try { return JSON.parse(localStorage.getItem(BASE_KEY)); } catch (e) { return null; }
+    }
+
+    function snapshot() {
+      return JSON.parse(JSON.stringify({ books, trash }));
+    }
+
+    function cleanData(data) {
+      if (!data || !Array.isArray(data.books) || !Array.isArray(data.trash)) {
+        throw new Error('共有データの内容が正しくありません。');
+      }
+      const clean = b => ({ description:'', owner:'', note:'', status:'保管中', borrower:'', lentAt:'', ...b, id:String(b.id).replace(/[^A-Za-z0-9_-]/g, '') });
+      return { books: data.books.map(clean), trash: data.trash.map(clean) };
+    }
+
+    function stable(value) {
+      if (!value) return '';
+      return JSON.stringify(Object.keys(value).sort().map(k => [k, value[k]]));
+    }
+
+    function indexData(data) {
+      const map = new Map();
+      data.trash.forEach(item => map.set(item.id, { place:'trash', item }));
+      data.books.forEach(item => map.set(item.id, { place:'books', item }));
+      return map;
+    }
+
+    // 前回同期した内容(base)と比べ、本1冊ごとに変更をまとめる。同じ本を両方が変えた場合は共有側を優先
+    function mergeData(base, local, remote) {
+      const b = indexData(base), l = indexData(local), r = indexData(remote);
+      const key = e => e ? e.place + stable(e.item) : '';
+      const result = { books: [], trash: [] };
+      const conflicts = [];
+      const ids = new Set([...l.keys(), ...r.keys()]);
+      // この端末で追加・移動した本は先頭に、それ以外は共有データの並び順にする
+      const front = [...ids].filter(id => l.has(id) && (!r.has(id) || r.get(id).place !== l.get(id).place));
+      const order = new Set([...front, ...r.keys(), ...l.keys()]);
+      order.forEach(id => {
+        const bk = key(b.get(id)), lk = key(l.get(id)), rk = key(r.get(id));
+        let chosen;
+        if (lk === bk) chosen = r.get(id);
+        else if (rk === bk || rk === lk) chosen = l.get(id);
+        else {
+          chosen = r.get(id);
+          conflicts.push((l.get(id) || r.get(id) || b.get(id)).item.title);
+        }
+        if (chosen) result[chosen.place].push(chosen.item);
+      });
+      return { data: result, conflicts };
+    }
+
+    function useData(data) {
+      books = JSON.parse(JSON.stringify(data.books));
+      trash = JSON.parse(JSON.stringify(data.trash));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(books));
+      localStorage.setItem(TRASH_KEY, JSON.stringify(trash));
+      renderTable();
+    }
+
+    async function callApi(method, body) {
+      const response = await fetch(API_URL, {
+        method,
+        headers: { 'Content-Type':'application/json', 'X-Passphrase':encodeURIComponent(passphrase) },
+        body: body ? JSON.stringify(body) : undefined,
+        cache: 'no-store'
+      });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(json.error || '通信失敗（HTTP ' + response.status + '）');
+        error.status = response.status;
+        throw error;
+      }
+      return json;
+    }
+
+    async function syncOnce() {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const remote = await callApi('GET');
+        const base = loadBase();
+        const before = snapshot();
+        let next, conflicts = [], needsSave;
+
+        if (!remote.exists) {
+          if (base) throw new Error('共有データが見つかりません。上書きを防ぐため中止しました。');
+          if (!confirm('共有データはまだありません。この端末の蔵書データを最初の共有データにしますか？')) return false;
+          next = before;
+          needsSave = true;
+        } else {
+          const shared = cleanData(remote.data);
+          if (!base) {
+            if (!confirm('この端末の蔵書データを、部の共有データに置き換えます。よろしいですか？')) return false;
+            saveBackup('共有データに接続する前の状態');
+            next = shared;
+            needsSave = false;
+          } else {
+            const merged = mergeData(base, before, shared);
+            next = merged.data;
+            conflicts = merged.conflicts;
+            const a = indexData(next), c = indexData(shared);
+            needsSave = a.size !== c.size || [...a].some(([id, e]) => !c.has(id) || c.get(id).place !== e.place || stable(c.get(id).item) !== stable(e.item));
+          }
+        }
+
+        if (needsSave) {
+          try {
+            await callApi('PUT', { data: next, sha: remote.sha });
+          } catch (error) {
+            if (error.status === 409) continue;
+            throw error;
+          }
+        }
+        if (!passphrase) return false;
+
+        // 通信中にこの端末で行った変更は残して、次の回で送る
+        const during = snapshot();
+        localStorage.setItem(BASE_KEY, JSON.stringify(next));
+        if (JSON.stringify(during) !== JSON.stringify(before)) {
+          useData(mergeData(before, during, next).data);
+          syncAgain = true;
+        } else {
+          useData(next);
+        }
+        if (conflicts.length) {
+          alert('ほかの人が先に変更したため、次の本はあなたの変更を反映できませんでした。内容を確認してください。\n\n' + conflicts.join('\n'));
+        }
+        return true;
+      }
+      throw new Error('更新が混み合っています。少し待って「最新にする」を押してください。');
+    }
+
+    function syncData() {
+      if (!API_URL) { setSyncStatus('中継役のURLが未設定のため、この端末内にだけ保存しています。'); return Promise.resolve(); }
+      if (!passphrase) { setSyncStatus('未接続：変更はこの端末にだけ保存されます。'); return Promise.resolve(); }
+      if (syncRunning) { syncAgain = true; return syncRunning; }
+      syncRunning = (async () => {
+        try {
+          let done;
+          do {
+            syncAgain = false;
+            setSyncStatus('共有データを確認中…');
+            done = await syncOnce();
+          } while (done && syncAgain);
+          setSyncStatus(done ? '✓ 共有済み：' + formatDateTime(new Date()) : '共有を中止しました。');
+        } catch (error) {
+          if (error.status === 401) {
+            passphrase = '';
+            localStorage.removeItem(PASS_KEY);
+          }
+          setSyncStatus('⚠ 未共有：' + error.message);
+        } finally {
+          syncRunning = null;
+        }
+      })();
+      return syncRunning;
+    }
+
+    document.getElementById('btn-connect').addEventListener('click', () => {
+      const input = document.getElementById('passphrase-input');
+      const value = input.value.trim();
+      if (!value) { setSyncStatus('合言葉を入力してください。'); return; }
+      passphrase = value;
+      localStorage.setItem(PASS_KEY, value);
+      input.value = '';
+      syncData();
+    });
+    document.getElementById('btn-sync').addEventListener('click', syncData);
+    document.getElementById('btn-disconnect').addEventListener('click', () => {
+      passphrase = '';
+      localStorage.removeItem(PASS_KEY);
+      setSyncStatus('切断しました。変更はこの端末にだけ保存されます。');
+    });
+    window.addEventListener('focus', () => { if (passphrase) syncData(); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && passphrase) syncData(); });
+
+    function initBackupIndicator() {
+      const backups = loadBackups();
+      const indicator = document.getElementById('backup-status');
+      if (backups.length > 0 && indicator) {
+        indicator.textContent = `● 自動バックアップ済（${backups[0].timestamp}）`;
+      }
+    }
+
+    function getCategoryBadge(cat) {
+      if (cat === '画集・写真集・図鑑など') {
+        return `<span class="badge badge-art">${escapeHtml(cat)}</span>`;
+      } else if (cat === '指南書') {
+        return `<span class="badge badge-guide">${escapeHtml(cat)}</span>`;
+      } else {
+        return `<span class="badge badge-story">${escapeHtml(cat)}</span>`;
+      }
+    }
+
+    function getStatusCell(b) {
+      const isLent = b.status === '貸出中';
+      if (isLent) {
+        const borrowerText = b.borrower ? `借主: ${escapeHtml(b.borrower)}` : '借主未記入';
+        const dateText = b.lentAt ? `貸出: ${escapeHtml(b.lentAt)}` : '';
+        return `
+          <button type="button" class="status-btn status-lent" onclick="handleStatusClick('${b.id}')" title="クリックで返却処理">
+            ● 貸出中
+          </button>
+          <span class="borrower-sub">${borrowerText}</span>
+          ${dateText ? `<span class="lent-date-sub">${dateText}</span>` : ''}
+        `;
+      } else {
+        return `
+          <button type="button" class="status-btn status-available" onclick="handleStatusClick('${b.id}')" title="クリックで貸出登録">
+            ● 保管中
+          </button>
+        `;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function updateCounts() {
+      document.getElementById('count-ALL').textContent = books.length;
+      document.getElementById('count-art').textContent = books.filter(b => b.category === '画集・写真集・図鑑など').length;
+      document.getElementById('count-guide').textContent = books.filter(b => b.category === '指南書').length;
+      document.getElementById('count-story').textContent = books.filter(b => b.category === '物語など').length;
+      document.getElementById('count-TRASH').textContent = trash.length;
+    }
+
+    function renderTable() {
+      updateCounts();
+      const thead = document.getElementById('table-head');
+      const tbody = document.getElementById('book-tbody');
+      const statusFilterEl = document.getElementById('status-filter');
+      const q = searchQuery.trim().toLowerCase();
+
+      if (currentCategory === 'TRASH') {
+        statusFilterEl.style.display = 'none';
+        thead.innerHTML = `
+          <tr>
+            <th data-sort="removedAt">除去日時 ↕</th>
+            <th data-sort="category">ジャンル ↕</th>
+            <th data-sort="title">タイトル ↕</th>
+            <th data-sort="description">解説 ↕</th>
+            <th data-sort="owner">持ち主 ↕</th>
+            <th data-sort="note">コメント・備考欄 ↕</th>
+            <th class="no-sort" style="text-align:right;">操作</th>
+          </tr>
+        `;
+        bindSortHeaders();
+
+        let filteredTrash = trash.filter(b => {
+          if (!q) return true;
+          return (
+            (b.title || '').toLowerCase().includes(q) ||
+            (b.description || '').toLowerCase().includes(q) ||
+            (b.owner || '').toLowerCase().includes(q) ||
+            (b.note || '').toLowerCase().includes(q) ||
+            (b.removedAt || '').toLowerCase().includes(q)
+          );
+        });
+
+        if (sortKey) {
+          filteredTrash.sort((a, b) => {
+            const va = (a[sortKey] || '').toString();
+            const vb = (b[sortKey] || '').toString();
+            return sortAsc ? va.localeCompare(vb, 'ja') : vb.localeCompare(va, 'ja');
+          });
+        }
+
+        if (filteredTrash.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="7" class="empty-state">ゴミ箱に履歴はありません。</td></tr>`;
+          return;
+        }
+
+        tbody.innerHTML = filteredTrash.map(b => `
+          <tr>
+            <td style="white-space:nowrap; font-size:12px; color:var(--text-muted);">${escapeHtml(b.removedAt || '')}</td>
+            <td>${getCategoryBadge(b.category)}</td>
+            <td class="col-title">${escapeHtml(b.title)}</td>
+            <td class="col-desc">${escapeHtml(b.description)}</td>
+            <td class="col-owner">${escapeHtml(b.owner)}</td>
+            <td class="col-note">${escapeHtml(b.note)}</td>
+            <td class="col-actions">
+              <button class="btn btn-sm btn-restore" onclick="restoreBook('${b.id}')">元に戻す</button>
+            </td>
+          </tr>
+        `).join('');
+        return;
+      }
+
+      statusFilterEl.style.display = '';
+      thead.innerHTML = `
+        <tr>
+          <th data-sort="status">貸出状況 ↕</th>
+          <th data-sort="category">ジャンル ↕</th>
+          <th data-sort="title">タイトル ↕</th>
+          <th data-sort="description">解説 ↕</th>
+          <th data-sort="owner">持ち主 ↕</th>
+          <th data-sort="note">コメント・備考欄 ↕</th>
+          <th class="no-sort" style="text-align:right;">操作</th>
+        </tr>
+      `;
+      bindSortHeaders();
+
+      let filtered = books.filter(b => {
+        const matchCat = currentCategory === 'ALL' || b.category === currentCategory;
+        if (!matchCat) return false;
+
+        const status = b.status || '保管中';
+        const matchStatus = currentStatusFilter === 'ALL' || status === currentStatusFilter;
+        if (!matchStatus) return false;
+
+        if (!q) return true;
+        return (
+          (b.title || '').toLowerCase().includes(q) ||
+          (b.description || '').toLowerCase().includes(q) ||
+          (b.owner || '').toLowerCase().includes(q) ||
+          (b.note || '').toLowerCase().includes(q) ||
+          (b.borrower || '').toLowerCase().includes(q) ||
+          (b.lentAt || '').toLowerCase().includes(q)
+        );
+      });
+
+      if (sortKey) {
+        filtered.sort((a, b) => {
+          const va = (a[sortKey] || '').toString();
+          const vb = (b[sortKey] || '').toString();
+          return sortAsc ? va.localeCompare(vb, 'ja') : vb.localeCompare(va, 'ja');
+        });
+      }
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-state">該当する書籍・資料が見つかりませんでした。</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(b => `
+        <tr>
+          <td class="col-status">${getStatusCell(b)}</td>
+          <td>${getCategoryBadge(b.category)}</td>
+          <td class="col-title">${escapeHtml(b.title)}</td>
+          <td class="col-desc">${escapeHtml(b.description)}</td>
+          <td class="col-owner">${escapeHtml(b.owner)}</td>
+          <td class="col-note">${escapeHtml(b.note)}</td>
+          <td class="col-actions">
+            <button class="btn btn-sm" onclick="openEditModal('${b.id}')">編集</button>
+            <button class="btn btn-sm btn-danger" onclick="removeBook('${b.id}')">除去</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    // 貸出ステータスボタンのクリック処理
+    const borrowBackdrop = document.getElementById('borrow-backdrop');
+    const borrowForm = document.getElementById('borrow-form');
+    const borrowerInput = document.getElementById('borrower-name');
+    const borrowDatetimePreview = document.getElementById('borrow-datetime-preview');
+
+    window.handleStatusClick = function(id) {
+      const book = books.find(b => b.id === id);
+      if (!book) return;
+
+      if (book.status === '貸出中') {
+        const who = book.borrower ? `（借主：${book.borrower}）` : '';
+        if (confirm(`「${book.title}」${who} を返却して「保管中」に戻しますか？`)) {
+          book.status = '保管中';
+          book.borrower = '';
+          book.lentAt = '';
+          commitChange(`返却：${book.title}`);
+          renderTable();
+        }
+      } else {
+        document.getElementById('borrow-book-id').value = book.id;
+        document.getElementById('borrow-book-title').textContent = `対象の本：${book.title}`;
+        borrowerInput.value = '';
+        borrowDatetimePreview.value = formatDateTime(new Date());
+        borrowBackdrop.classList.add('open');
+        setTimeout(() => borrowerInput.focus(), 50);
+      }
+    };
+
+    borrowForm.addEventListener('submit', e => {
+      e.preventDefault();
+      const id = document.getElementById('borrow-book-id').value;
+      const name = borrowerInput.value.trim();
+      if (!name) return;
+
+      const book = books.find(b => b.id === id);
+      if (book && book.status === '貸出中') {
+        alert(`この本はすでに貸出中です（借主：${book.borrower}）`);
+      } else if (book) {
+        book.status = '貸出中';
+        book.borrower = name;
+        book.lentAt = formatDateTime(new Date());
+        commitChange(`貸出：${book.title}（${name}）`);
+        renderTable();
+      }
+      borrowBackdrop.classList.remove('open');
+    });
+
+    document.getElementById('btn-borrow-cancel').addEventListener('click', () => {
+      borrowBackdrop.classList.remove('open');
+    });
+
+    borrowBackdrop.addEventListener('click', e => {
+      if (e.target === borrowBackdrop) borrowBackdrop.classList.remove('open');
+    });
+
+    // タブ切り替え
+    document.getElementById('category-tabs').addEventListener('click', e => {
+      const btn = e.target.closest('.tab-btn');
+      if (!btn) return;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentCategory = btn.dataset.cat;
+      sortKey = '';
+      renderTable();
+    });
+
+    // 貸出状況フィルタ
+    document.getElementById('status-filter').addEventListener('change', e => {
+      currentStatusFilter = e.target.value;
+      renderTable();
+    });
+
+    // 検索
+    document.getElementById('search-input').addEventListener('input', e => {
+      searchQuery = e.target.value;
+      renderTable();
+    });
+
+    // ソート見出しイベント登録
+    function bindSortHeaders() {
+      document.querySelectorAll('th[data-sort]').forEach(th => {
+        th.addEventListener('click', () => {
+          const key = th.dataset.sort;
+          if (sortKey === key) {
+            sortAsc = !sortAsc;
+          } else {
+            sortKey = key;
+            sortAsc = true;
+          }
+          renderTable();
+        });
+      });
+    }
+
+    // 追加・編集モーダル制御
+    const backdrop = document.getElementById('modal-backdrop');
+    const form = document.getElementById('book-form');
+    const statusSelect = document.getElementById('book-status');
+    const editBorrowerGroup = document.getElementById('edit-borrower-group');
+    const editBorrowerInput = document.getElementById('book-borrower');
+    const editLentAtInput = document.getElementById('book-lent-at');
+
+    function toggleBorrowerField() {
+      if (statusSelect.value === '貸出中') {
+        editBorrowerGroup.style.display = 'block';
+        editBorrowerInput.required = true;
+        if (!editLentAtInput.value) {
+          editLentAtInput.value = formatDateTime(new Date());
+        }
+      } else {
+        editBorrowerGroup.style.display = 'none';
+        editBorrowerInput.required = false;
+        editBorrowerInput.value = '';
+        editLentAtInput.value = '';
+      }
+    }
+
+    statusSelect.addEventListener('change', toggleBorrowerField);
+
+    document.getElementById('btn-add').addEventListener('click', () => {
+      document.getElementById('modal-title').textContent = '本を追加';
+      document.getElementById('book-id').value = '';
+      document.getElementById('book-category').value =
+        (currentCategory === 'ALL' || currentCategory === 'TRASH') ? '画集・写真集・図鑑など' : currentCategory;
+      document.getElementById('book-title').value = '';
+      document.getElementById('book-desc').value = '';
+      document.getElementById('book-owner').value = '';
+      document.getElementById('book-note').value = '';
+      statusSelect.value = '保管中';
+      toggleBorrowerField();
+      backdrop.classList.add('open');
+    });
+
+    let editingOriginal = '';
+
+    window.openEditModal = function(id) {
+      const book = books.find(b => b.id === id);
+      if (!book) return;
+      editingOriginal = stable(book);
+      document.getElementById('modal-title').textContent = '本を編集';
+      document.getElementById('book-id').value = book.id;
+      document.getElementById('book-category').value = book.category;
+      document.getElementById('book-title').value = book.title;
+      document.getElementById('book-desc').value = book.description;
+      document.getElementById('book-owner').value = book.owner;
+      document.getElementById('book-note').value = book.note;
+      statusSelect.value = book.status || '保管中';
+      toggleBorrowerField();
+      editBorrowerInput.value = book.borrower || '';
+      editLentAtInput.value = book.lentAt || '';
+      backdrop.classList.add('open');
+    };
+
+    // 除去（ゴミ箱へ移動して履歴を残す）
+    window.removeBook = function(id) {
+      const book = books.find(b => b.id === id);
+      if (!book) return;
+      if (confirm(`「${book.title}」を一覧から除去して「ゴミ箱」へ移動しますか？`)) {
+        books = books.filter(b => b.id !== id);
+        trash.unshift({
+          ...book,
+          status: '保管中',
+          borrower: '',
+          lentAt: '',
+          removedAt: formatDateTime(new Date())
+        });
+        commitChange(`除去（ゴミ箱へ移動）：${book.title}`);
+        renderTable();
+      }
+    };
+
+    // ゴミ箱から復元
+    window.restoreBook = function(id) {
+      const item = trash.find(b => b.id === id);
+      if (!item) return;
+      trash = trash.filter(b => b.id !== id);
+      const { removedAt, ...restoredBook } = item;
+      books.unshift({
+        ...restoredBook,
+        status: '保管中',
+        borrower: '',
+        lentAt: ''
+      });
+      commitChange(`ゴミ箱から復元：${item.title}`);
+      renderTable();
+    };
+
+    document.getElementById('btn-cancel').addEventListener('click', () => {
+      backdrop.classList.remove('open');
+    });
+
+    backdrop.addEventListener('click', e => {
+      if (e.target === backdrop) backdrop.classList.remove('open');
+    });
+
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      const id = document.getElementById('book-id').value;
+      const status = statusSelect.value;
+      const borrower = status === '貸出中' ? editBorrowerInput.value.trim() : '';
+      const lentAt = status === '貸出中' ? (editLentAtInput.value.trim() || formatDateTime(new Date())) : '';
+
+      const item = {
+        id: id || String(Date.now()),
+        category: document.getElementById('book-category').value,
+        title: document.getElementById('book-title').value.trim(),
+        description: document.getElementById('book-desc').value.trim(),
+        owner: document.getElementById('book-owner').value.trim(),
+        note: document.getElementById('book-note').value.trim(),
+        status,
+        borrower,
+        lentAt
+      };
+
+      if (id && stable(books.find(b => b.id === id)) !== editingOriginal) {
+        alert('編集中に、この本がほかの人によって変更されました。もう一度「編集」を開いてください。');
+        backdrop.classList.remove('open');
+        return;
+      }
+
+      if (id) {
+        const idx = books.findIndex(b => b.id === id);
+        if (idx !== -1) books[idx] = item;
+        commitChange(`編集：${item.title}`);
+      } else {
+        books.unshift(item);
+        commitChange(`追加：${item.title}`);
+      }
+
+      backdrop.classList.remove('open');
+      renderTable();
+    });
+
+    // バックアップ履歴モーダル
+    const backupBackdrop = document.getElementById('backup-backdrop');
+    const backupListEl = document.getElementById('backup-list');
+
+    document.getElementById('btn-backups').addEventListener('click', () => {
+      const backups = loadBackups();
+      if (backups.length === 0) {
+        backupListEl.innerHTML = `<div class="empty-state" style="padding:20px;">まだバックアップ履歴がありません。変更を行うと自動で保存されます。</div>`;
+      } else {
+        backupListEl.innerHTML = backups.map((bk, idx) => `
+          <div class="backup-item">
+            <div class="backup-item-info">
+              <span class="backup-item-time">${escapeHtml(bk.timestamp)}（蔵書 ${bk.books.length}件 / ゴミ箱 ${(bk.trash || []).length}件）</span>
+              <span class="backup-item-reason">${escapeHtml(bk.reason)}</span>
+            </div>
+            <button type="button" class="btn btn-sm" onclick="restoreBackup(${idx})">この時点に戻す</button>
+          </div>
+        `).join('');
+      }
+      backupBackdrop.classList.add('open');
+    });
+
+    window.restoreBackup = function(index) {
+      const backups = loadBackups();
+      const target = backups[index];
+      if (!target) return;
+      if (confirm(`${target.timestamp}（${target.reason}）のバックアップ時点にデータを復元しますか？`)) {
+        books = JSON.parse(JSON.stringify(target.books));
+        trash = JSON.parse(JSON.stringify(target.trash || []));
+        commitChange(`バックアップから復元（${target.timestamp}）`);
+        backupBackdrop.classList.remove('open');
+        renderTable();
+      }
+    };
+
+    document.getElementById('btn-backup-close').addEventListener('click', () => {
+      backupBackdrop.classList.remove('open');
+    });
+
+    backupBackdrop.addEventListener('click', e => {
+      if (e.target === backupBackdrop) backupBackdrop.classList.remove('open');
+    });
+
+    // 初期状態に戻す
+    document.getElementById('btn-reset').addEventListener('click', () => {
+      if (confirm('初期の蔵書リストに戻しますか？共有中の場合は部員全員のデータが変わります。（バックアップ履歴からは復元可能です）')) {
+        books = JSON.parse(JSON.stringify(DEFAULT_BOOKS));
+        trash = [];
+        commitChange('初期状態へリセット');
+        renderTable();
+      }
+    });
+
+    // CSVダウンロード（Excel対応BOM付きUTF-8）
+    document.getElementById('btn-export').addEventListener('click', () => {
+      const header = ['貸出状況', '借りている人', '貸出日時', 'ジャンル', 'タイトル', '解説', '持ち主', 'コメント・備考欄'];
+      const rows = books.map(b => [
+        b.status || '保管中',
+        b.borrower || '',
+        b.lentAt || '',
+        b.category,
+        b.title,
+        b.description,
+        b.owner,
+        b.note
+      ]);
+      const csvContent = [header, ...rows]
+        .map(row => row.map(cell => `"${String(cell || '').replace(/"/g, '""')}"`).join(','))
+        .join('\r\n');
+
+      const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      a.download = `art_club_books_${dateStamp}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
+
+    // CSV読込
+    document.getElementById('csv-import').addEventListener('change', e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => {
+        const text = ev.target.result;
+        const rows = parseCSV(text);
+        if (rows.length < 2) {
+          alert('有効なCSVデータが見つかりませんでした。');
+          return;
+        }
+        const headerRow = rows[0];
+        const hasLentAtCol = headerRow[2] === '貸出日時';
+        const hasStatusCol = headerRow[0] === '貸出状況';
+        const imported = [];
+
+        for (let i = 1; i < rows.length; i++) {
+          const r = rows[i];
+          if (hasLentAtCol) {
+            if (!r[4] && !r[3]) continue;
+            const cat = ['画集・写真集・図鑑など', '指南書', '物語など'].includes(r[3]) ? r[3] : '画集・写真集・図鑑など';
+            const status = r[0] === '貸出中' ? '貸出中' : '保管中';
+            imported.push({
+              id: String(Date.now() + i),
+              status,
+              borrower: status === '貸出中' ? (r[1] || '') : '',
+              lentAt: status === '貸出中' ? (r[2] || '') : '',
+              category: cat,
+              title: r[4] || '',
+              description: r[5] || '',
+              owner: r[6] || '',
+              note: r[7] || ''
+            });
+          } else if (hasStatusCol) {
+            if (!r[3] && !r[2]) continue;
+            const cat = ['画集・写真集・図鑑など', '指南書', '物語など'].includes(r[2]) ? r[2] : '画集・写真集・図鑑など';
+            const status = r[0] === '貸出中' ? '貸出中' : '保管中';
+            imported.push({
+              id: String(Date.now() + i),
+              status,
+              borrower: status === '貸出中' ? (r[1] || '') : '',
+              lentAt: '',
+              category: cat,
+              title: r[3] || '',
+              description: r[4] || '',
+              owner: r[5] || '',
+              note: r[6] || ''
+            });
+          } else {
+            if (!r[1] && !r[0]) continue;
+            const cat = ['画集・写真集・図鑑など', '指南書', '物語など'].includes(r[0]) ? r[0] : '画集・写真集・図鑑など';
+            imported.push({
+              id: String(Date.now() + i),
+              status: '保管中',
+              borrower: '',
+              lentAt: '',
+              category: cat,
+              title: r[1] || '',
+              description: r[2] || '',
+              owner: r[3] || '',
+              note: r[4] || ''
+            });
+          }
+        }
+        if (imported.length > 0 && confirm(`${imported.length}件のデータを読み込み、現在のリストを置き換えますか？`)) {
+          books = imported;
+          commitChange(`CSV読込（${imported.length}件）`);
+          renderTable();
+        }
+        e.target.value = '';
+      };
+      reader.readAsText(file, 'UTF-8');
+    });
+
+    function parseCSV(text) {
+      const rows = [];
+      let row = [], cur = '', inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i], next = text[i + 1];
+        if (inQuotes) {
+          if (ch === '"' && next === '"') { cur += '"'; i++; }
+          else if (ch === '"') { inQuotes = false; }
+          else { cur += ch; }
+        } else {
+          if (ch === '"') { inQuotes = true; }
+          else if (ch === ',') { row.push(cur); cur = ''; }
+          else if (ch === '\n' || (ch === '\r' && next === '\n')) {
+            row.push(cur); rows.push(row); row = []; cur = '';
+            if (ch === '\r') i++;
+          } else { cur += ch; }
+        }
+      }
+      if (cur.length > 0 || row.length > 0) { row.push(cur); rows.push(row); }
+      return rows;
+    }
+
+    initBackupIndicator();
+    renderTable();
+    syncData();
+  </script>
+</body>
+</html>
